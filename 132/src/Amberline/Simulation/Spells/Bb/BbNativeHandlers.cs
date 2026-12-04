@@ -674,6 +674,13 @@ internal sealed partial class BbNativeHandlers : IBbNativeHandler
         if (set)
         {
             if (call.Value("OverrideAnim") is not string replacement) return;
+            // NOT RETAIL: batch 955, owner request 4 December 2026. Retail sends every override. The 132 client maps the played name through
+            // the override map with no fallback, so a clip the skin lacks plays nothing: the
+            // shipped CharScriptEzreal adds EzrealFastRunAnim (Run -> Run2) above 390 speed for every skin, and only Pulsefire's blend file
+            // has Run2, so the other skins stopped running. A hero whose skin list lacks the clip keeps its own animation instead; a pushed
+            // character layer plays another record's clips, so it is left as shipped.
+            if (unit.Kind == EntityKind.Hero && !unit.CharacterLayers.Any() &&
+                Spells.Data.SkinListLacksAnimation(unit.ChampionName, unit.SkinId, replacement)) return;
             unit.ScriptAnimationOverrides[key] = replacement;
         }
         else if (!unit.ScriptAnimationOverrides.Remove(key)) return;

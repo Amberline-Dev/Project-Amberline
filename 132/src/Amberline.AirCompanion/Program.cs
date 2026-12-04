@@ -156,8 +156,7 @@ public static class Program
                 invitation = cached ?? invitation with { Token64hex = "", Bearer = null };
                 remoteProxy = await AirRemoteProxy.StartWithPortsAsync(invitation, CompanionLine.PlatformHttpPort, CompanionLine.RtmpPort, CompanionLine.ChatPort, stop.Token, connections);
                 var proxyHealth = new Uri($"http://127.0.0.1:{remoteProxy.HttpPort}/health");
-                if (!await WaitForHealthAsync(proxyHealth, stop.Token))
-                    throw new IOException($"The remote AIR platform did not become ready within {PlatformStartupTimeout.TotalSeconds:0}s.");
+                if (await WaitForHealthAsync(proxyHealth, stop.Token) is int answer) throw RemoteNotReady(answer);
                 Console.WriteLine(cached is null
                     ? $"Remote AIR platform ready on local proxy HTTP {remoteProxy.HttpPort}; sign in with the login the host sent you in the AIR client."
                     : $"Connected remote AIR platform; local proxy HTTP {remoteProxy.HttpPort}, RTMP {CompanionLine.RtmpPort}, chat {CompanionLine.ChatPort}.");
@@ -598,30 +597,57 @@ public static class Program
         }
     }
 
-    private static async Task<bool> IsPlatformReadyAsync(Uri health, CancellationToken stop)
+    private static async Task<bool> IsPlatformReadyAsync(Uri health, CancellationToken stop) =>
+        await ProbeHealthAsync(health, PlatformHealthTimeout, stop) is null;
+
+    /// <summary>
+    /// One <c>/health</c> probe on loopback: null when it answers ready within <paramref name="timeout"/>, otherwise the HTTP status it
+    /// answered, or 0 for no answer. Batch 956: never through a proxy. Under Wine a Linux desktop's <c>http_proxy</c> reaches the Windows
+    /// programs, and the default client sent this loopback probe to that proxy.
+    /// </summary>
+    private static async Task<int?> ProbeHealthAsync(Uri health, TimeSpan timeout, CancellationToken stop)
     {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
-        timeout.CancelAfter(PlatformHealthTimeout);
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        limit.CancelAfter(timeout);
         try
         {
-            using var client = new HttpClient { Timeout = PlatformHealthTimeout };
-            using var response = await client.GetAsync(health, timeout.Token);
-            return response.IsSuccessStatusCode && IsReadyHealth(await response.Content.ReadAsStringAsync(timeout.Token));
+            using var client = new HttpClient(new HttpClientHandler { UseProxy = false }) { Timeout = timeout };
+            using var response = await client.GetAsync(health, limit.Token);
+            return response.IsSuccessStatusCode && IsReadyHealth(await response.Content.ReadAsStringAsync(limit.Token)) ? null : (int)response.StatusCode;
         }
         catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException or JsonException)
-        { return false; }
+        { return 0; }
     }
 
-    private static async Task<bool> WaitForHealthAsync(Uri health, CancellationToken stop)
+    /// <summary>
+    /// A friend's start: the host's <c>/health</c> through the local proxy (AirRemoteProxy), which fetches it from the host over the pinned
+    /// HTTPS port. Null once it answers ready, otherwise what the last probe got (<see cref="ProbeHealthAsync"/>). Batch 956: one probe is a
+    /// new TLS connection and a round trip to the host, so each may take the rest of the wait. With the local platform's 1 s, a slower
+    /// route (Wine's TLS, a distant host) was cut before every answer, each cut closed its connection, and a Linux player's start gave up
+    /// with nothing in its log.
+    /// </summary>
+    internal static async Task<int?> WaitForHealthAsync(Uri health, CancellationToken stop)
     {
         var deadline = DateTime.UtcNow + PlatformStartupTimeout;
-        while (DateTime.UtcNow < deadline)
+        int? last = 0;
+        for (var left = PlatformStartupTimeout; left > TimeSpan.Zero; left = deadline - DateTime.UtcNow)
         {
-            stop.ThrowIfCancellationRequested();
-            if (await IsPlatformReadyAsync(health, stop)) return true;
+            if ((last = await ProbeHealthAsync(health, left, stop)) is null) return null;
             await Task.Delay(PlatformProbeInterval, stop);
         }
-        return false;
+        return last;
+    }
+
+    /// <summary>
+    /// Batch 956: the start's error when the host's <c>/health</c> never answered ready. No answer, or the proxy's 502 (it could not reach
+    /// the host), is a <see cref="TaskCanceledException"/>, which the start shows as "Cannot reach" with what to do (PlayerMode.StartProblem,
+    /// as for PlayerInstall.GetAsync's time limit); any other answer is the host's own and keeps "could not start". The text says which.
+    /// </summary>
+    internal static Exception RemoteNotReady(int answer)
+    {
+        var text = $"The remote AIR platform did not become ready within {PlatformStartupTimeout.TotalSeconds:0}s (" +
+                   (answer == 0 ? "no answer)." : $"the last answer was HTTP {answer}{(answer == 200 ? ", not ready" : "")}).");
+        return answer is 0 or 502 ? new TaskCanceledException(text, new TimeoutException(text)) : new IOException(text);
     }
 
     private static async Task<bool> WaitForPlatformReadyAsync(Uri health, Process process, CancellationToken stop)
