@@ -1126,7 +1126,12 @@ internal sealed class BbBuffRuntime
         if (script is not null && IsNonDispellable(script)) payload.NonDispellable = true;
         // The add's IsHiddenOnClient is the isHidden byte of its 0xBF: the client keeps the buff and its sound and never draws it on the HUD buff bar.
         // Brand's CharScript adds BrandPassiveSound (an empty script: no BuffTextureName) with it; without the byte the bar drew a blank square for it.
-        if (request.HiddenOnClient) payload.HiddenOnClient = true;
+        // NOT RETAIL (batch 958, owner decision 4 December 2026: hide it): CharScriptEzreal adds EzrealFastRunAnim above 390 speed as
+        // BUFF_CombatEnchancer with IsHiddenOnClient false, and its script names no BuffTextureName, so retail's client drew a buff-bar slot
+        // with no image (Ezreal with Boots of Mobility, out of combat). The payload flag feeds the live add and the replay snapshot alike
+        // (BuffState.HiddenOnClientByte). Only this buff: the other icon-less shipped adds stay as shipped.
+        if (request.HiddenOnClient || string.Equals(request.Name, "EzrealFastRunAnim", StringComparison.OrdinalIgnoreCase))
+            payload.HiddenOnClient = true;
         if (perCaster) payload.PerCaster = true;
         // BUFF_STACKS_AND_OVERLAPS: every application is its own instance with its own timer (Reckoning's slow); see
         // BuffLifecycle.AddOverlappingBuff. Each application runs OnBuffActivate and OnBuffDeactivate on its own.
